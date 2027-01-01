@@ -2,11 +2,42 @@
 
 [English](README.md) · **简体中文**
 
-> **混合推理 V2**　提供 SSD 直接查表、CPU 热行缓存、TP2 分档计算图和 OpenCode 自动工具调用。参见[启用方式与验证范围](docs/hybrid-v2.zh.md)。本仓库基于 [JiaSalixYe/vllm-ascend-310p 的 376de00](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/376de0028c0652f4f9918956f2c795269ae7296a) 独立维护。下文历史性能数据来自原版。
+> **混合推理 V2**　基于 [JiaSalixYe/vllm-ascend-310p](https://github.com/JiaSalixYe/vllm-ascend-310p) 的 [`376de00`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/376de0028c0652f4f9918956f2c795269ae7296a) 继续开发，新增 CPU 热行缓存、TP2 分档计算图、SSD 直接查表和 OpenCode 自动工具调用。[部署配置](docs/hybrid-v2.zh.md) · [致谢](#致谢)
 
 面向昇腾 310P 的 vLLM-Ascend 社区增强版，专注于模型适配、极致性能优化与实际部署。
 
 本仓库只提供增量适配。默认 Docker 镜像提供上游 vLLM-Ascend 和 vLLM 源码。[versions.toml](versions.toml) 记录镜像摘要和两个项目的完整提交号，默认镜像无需另行克隆或安装上游。改用 [release 镜像](docs/deployment.md#release)时，`prepare.sh` 优先复用校验通过的本地源码，缺少时自动直连 GitHub 获取固定版本。离线部署请参照[手动下载 vLLM-Ascend 和目录检查](docs/deployment.md#release-source)。
+
+## Qwen4-35B-A3B W8A8 双 310P3 实测
+
+2026 年 12 月 31 日实测，短文请求生成 256 个 token，**整条请求的耗时中位数缩短了 2.00 秒**。各轮均使用同一台 ARM64 主机、同一套 W8A8 权重和 release 镜像，采用 TP2、P96、MTP K=1，单请求串行执行，关闭前缀缓存。
+
+### 原版与混合版 V2
+
+同一条短文提示，输入 46 个 token，输出 256 个 token。两版各取 3 次复测的中位数。两组数据来自不同批次，预热历史和上下文预算有所不同。以下推理数据均在启用 SSD 直接读取和自动工具调用之前取得。
+
+| 短文指标 | 原版 `376de00` | 混合版 V2 | 变化 |
+|---|---:|---:|---:|
+| 首字延迟（TTFT） | 1.165 秒 | 0.430 秒 | −63.1% |
+| 解码速度 | 27.60 tok/s | 31.92 tok/s | +15.6% |
+| 端到端耗时 | 10.444 秒 | 8.440 秒 | −19.2% |
+
+输入与输出的总预算从 **262,144 增至 393,216 个 token（+50%）**。混合版 V1 在一次检索中从 393,184 个输入 token 里正确找回开头的编号，实际输出 7 个 token，耗时 912.44 秒。单次检索无法代表整个窗口内的回答准确率。
+
+### 相同 384K 预算下的混合版 V1 与 V2
+
+两版每个进程均使用 64 MiB 的 CPU 行缓存。V2 增加了 QSA 槽位共享、按上下文长度分档的计算图和 TP2 草稿归约。各场景分别剔除每版首个请求，表中按 V1 → V2 列出复测中位数。百分比按记录值计算后再舍入。
+
+| 场景（输入 / 输出 token） | 每版复测次数 | 解码速度（tok/s） | 解码变化 | 首字延迟（秒） | 端到端耗时（秒） |
+|---|---:|---:|---:|---:|---:|
+| 短文（46 / 256） | 3 | 31.39 → 31.92 | +1.67% | 0.449 → 0.430 | 8.562 → 8.440 |
+| 代码（54 / 384） | 3 | 33.79 → 34.21 | +1.25% | 0.432 → 0.427 | 11.819 → 11.623 |
+| 跨过 2,048 token（1,899 / 384） | 3 | 29.29 → 31.24 | +6.64% | 2.724 → 2.706 | 15.804 → 14.972 |
+| 长文（14,936 / 256） | 2 | 26.37 → 28.62 | +8.55% | 18.775 → 20.819 | 28.446 → 29.729 |
+
+长文场景的**首字延迟增加了 10.89%**，解码提速未能抵消这段等待，**端到端耗时增加了 4.51%**。计入首轮后，V1 与 V2 的 15 对请求输出文本摘要全部一致。样本量有限，无法据此判定整模精度。
+
+**SSD 权重加载。** 后续切换存储时，两轮权重加载合计耗时从机械盘的 **627.61 秒降至 SSD 的 117.77 秒（−81.24%）**。两种配置各观测一次启动，文件缓存状态可能不同。该指标只计权重加载阶段。[实测方法与局限](docs/hybrid-v2.zh.md#实测方法与分阶段结果) · [测速脚本](scripts/internal/bench_hybrid.py)
 
 ## Qwen4-35B-A3B W8A8 演示版
 
@@ -18,7 +49,7 @@
 |---|---|---|
 | x86-64 双芯 | 默认 TP2 专用路径，P96 | 默认镜像已实测推理与性能 |
 | [通用多芯](docs/deployment.md#multi-chip) | 设 `QWEN4_TP=4`、`8` 或 `16`，按芯片数计算 | 两套镜像均通过离线预检。实机仅测过 `QWEN4_PATH=generic` 强制通用 TP2 |
-| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | 已在 ARM64 虚拟机验证 release 无卡部署，未验证 ARM 实机推理 |
+| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | 原项目验证了 ARM64 虚拟机无卡部署。本项目已用 release 镜像在双 310P3 上实测 TP2 推理。 |
 | [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | 准备前执行 `export QWEN4_IMAGE=release`，脚本自动准备源码 | x86-64 通用 TP2 的 K=1 分别实测 64K 和四并发，早期版本另测过 K=3 |
 
 ### 快速开始
@@ -48,7 +79,7 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 要试[通用路径加速](docs/deployment.md#generic-fast)，启动时可用 `QWEN4_GENERIC_FAST=1 ./scripts/serve.sh "$MODEL_DIR"`。它会选择通用路径，保留 9,216 的默认总长度。分块默认改为 2,048，已指定的选项优先。双芯默认仍走专用路径。
 
-### 实测与限制
+### 原项目历史实测与限制
 
 #### 12 月 25 日 · 可选的 GDN 尾段融合
 
@@ -74,6 +105,8 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ### 致谢
 
-Thanks to [zheng9976](https://github.com/zheng9976) for the initial Qwen4 adaptation for Ascend 310P in [PR #25587](https://github.com/vllm-project/vllm-ascend/pull/25587), which provided the starting point for our subsequent development and optimization.
+特别感谢原作者 [JiaSalixYe](https://github.com/JiaSalixYe) 创建并开源 [vllm-ascend-310p](https://github.com/JiaSalixYe/vllm-ascend-310p)。有了原项目提供的算子、部署脚本和性能基线，我才有机会在此基础上进一步优化 Qwen4 在昇腾 310P 上的推理性能，并衡量每一轮优化的效果。
 
-We also thank [vLLM](https://github.com/vllm-project/vllm) and [vLLM Ascend](https://github.com/vllm-project/vllm-ascend) contributors, [OpenSensor](https://github.com/opensensor/vllm-ascend) for 310P operator research, the original GDN kernel authors at Tianjin University, Qwen and neusemi.
+感谢 [zheng9976](https://github.com/zheng9976) 在 [PR #25587](https://github.com/vllm-project/vllm-ascend/pull/25587) 中完成 Qwen4 对昇腾 310P 的初始适配。
+
+同时感谢 [vLLM](https://github.com/vllm-project/vllm) 和 [vLLM Ascend](https://github.com/vllm-project/vllm-ascend) 的贡献者、研究 310P 算子的 [OpenSensor](https://github.com/opensensor/vllm-ascend)、天津大学的 GDN 内核原作者，以及 Qwen 和 neusemi。
