@@ -1,6 +1,8 @@
 # 在昇腾 310P 上部署 Qwen4-35B-A3B W8A8
 
-本指南适用于 `demo-qwen4-35b-a3b-w8a8` 分支。Docker 服务默认一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
+> 2027-01-01 优化版需要重编内核。脚本使用 runc 显式映射设备和驱动，构建输出临时盘为 1 GiB。参见[混合推理 V2 配置和验证记录](hybrid-v2.zh.md)。下文历史性能数据来自原版。
+
+本指南适用于优化版 `main` 分支。Docker 服务默认一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
 
 [1 环境](#版本和容量) · [2 代码](#获取代码) · [3 镜像](#获取基础镜像) · [手动下载 vLLM-Ascend](#release-source) · [4 权重](#下载模型) · [5 准备](#编译与离线检查) · [6 启动](#启动服务) · [7 验收](#验证接口与停止)
 
@@ -79,8 +81,8 @@ docker ps
 在宿主机同一个 Bash 终端依次操作。每一步失败后先排查，避免使用之前构建的文件。所有下载均需确认实际出口直连，尤其是 Docker 守护进程和模型下载工具。
 
 ```bash
-git clone --single-branch --branch demo-qwen4-35b-a3b-w8a8 https://github.com/JiaSalixYe/vllm-ascend-310p.git
-cd vllm-ascend-310p
+git clone --single-branch --branch main https://github.com/UYSAUIYO/vllm-ascend-310p-optimized.git
+cd vllm-ascend-310p-optimized
 export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 ```
 
@@ -101,8 +103,8 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。升级后请在目标机上重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。脚本自动选择架构，release 的原生扩展与目标镜像中的原件核对。镜像仍须包含固定提交的源码和 310P 算子编译树。
 
-- **x86-64** 沿用仓库中按镜像固定的编译产物 SHA-256。
-- **ARM64** 使用相同的源码校验。脚本在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录，因此准备时间会更长。后续启动按构建目录内的 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
+- **x86-64** 原版按镜像固定全部 SHA-256。优化副本中未更换的内核继续按原摘要核对。更换的目标见 [REBUILT](../scripts/internal/artifacts.py)，由两次独立编译校验。
+- **两种架构** 均校验源码，在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录。后续启动按构建目录内的 `amd64-*.sha256` 或 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
 
 本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。ARM 实机还需要验证驱动、设备通信和推理。
 
@@ -626,9 +628,9 @@ unset QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_PREFIX_CACHING
 <a id="gdn-tail"></a>
 #### 可选的 GDN 尾段融合
 
-GDN 按 64 个 token 分块处理 Prefill。每条请求的最后一段可能只有 1～63 个 token。设置 `QWEN4_GDN_TAIL=1` 会把这段的逐步递推合成一次算子调用，保留每一步写回 FP16 的舍入顺序。完整块、Decode 和专用 TP2 的计算方式不变。输入长度是 64 的整数倍时，单个完整分块不会触发融合。
+GDN 按 64 个 token 分块处理 Prefill。每条请求的最后一段可能只有 1～63 个 token。设置 `QWEN4_GDN_TAIL=1` 会把这段的逐步递推合成一次算子调用，保留每一步写回 FP16 的舍入顺序。输入长度是 64 的整数倍时，单个完整分块不会触发融合。完整块的 QK 复用由设备内核根据形状独立判断。
 
-默认关闭，单独开启 `QWEN4_GENERIC_FAST=1` 也不会开启它。请在新终端设置好模型目录和镜像，先按下方命令做预检。确认设备空闲后，去掉 `--check` 启动。
+本副本在专用 TP2 的 P96 和 P101 默认开启，可用 `QWEN4_GDN_TAIL=0` 关闭。通用路径与 p96-base 默认关闭，单独开启 `QWEN4_GENERIC_FAST=1` 也不会开启它。请在新终端设置好模型目录和镜像，先按下方命令做预检。确认设备空闲后，去掉 `--check` 启动。
 
 ```bash
 # 单并发
@@ -763,7 +765,8 @@ QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 QWEN4_MTP_ROUTER=rowwise s
 |`QWEN4_GDN_ALIGN`|`0`|`1` 让调度器尽量在 64 个 token 的边界结束中间 Prefill 分块，减少尾部逐行递推。`tail` 在此基础上尽量给最后一块留出至少 129 个 token。每步或每请求的有效上限低于 192 时，`tail` 退回 `1`。两种模式都保留 Decode 和草稿验证逻辑。|
 |`QWEN4_MTP_QSA`|`serial`|`batch` 适用于通用 `graph-mtp`。每组最多四行验证共用一次压缩键读取和索引打分，各行独立判断哪些位置可见。|
 |`QWEN4_QSA_METADATA`|`native`|`device` 仅适用于通用路径。在设备上计算每个 token 属于哪条请求，让同一批中的目标模型层复用缓存写入位置。草稿单独计算。单请求解码图按页刷新行号，每轮重新读取物理页表。重排请求时，原始键的环形缓存只传必需的页号。已在[双芯实测](performance.md#generic-pipe)中核对。设回 `native` 或取消变量即可恢复。|
-|`QWEN4_GDN_TAIL`|`0`|设为 `1` 试用[通用路径 GDN 尾段融合](#gdn-tail)。与控制调度分块的 `QWEN4_GDN_ALIGN` 分开设置。|
+|`QWEN4_GDN_TAIL`|专用 P96、P101 为 `1`，其余为 `0`|控制 [GDN 尾段融合](#gdn-tail)。与控制调度分块的 `QWEN4_GDN_ALIGN` 分开设置。|
+|`QWEN4_HC_PARTIAL`|`0`|设为 `1` 试用 HC 分组均方。仅限专用 TP2 或通用 fused HC。FP32 求和顺序改变，先验证精度。|
 |`QWEN4_BATCH_MODE`|`native`|`replay` 让短请求的并发校验与图回放保留相同的尾组位置。`stable` 减少更换 K 或合批时的舍入差异。它在 NPU 上调整 W8A8 专家投影的行数、共享专家门控的累加方式、PLE 点积的分组和 QSA 的 Softmax 宽度。会增加计算和临时显存。建议先用 `mtp-tail` 对照关闭 MTP 时的输出，再用 `concurrent` 和 `mtp-overlap` 比较短题与长文续写。|
 
 输入 5137 个 token、每步预算 1024 时，单独运行的 `1` 模式通常分成 5 × 1024 + 17。`tail` 改为 4 × 1024 + 896 + 145，避免最后 17 个 token 单独进入小批量专家投影。它只调整分块位置，不填充输入。原来只剩 1 个 token 的尾块保留原样，以便复用 Decode 路径。并发时可能把剩余预算不足的请求推迟到下一步，首个请求仍能推进。分块变化可能改变候选概率，不能保证所有请求逐位相同。

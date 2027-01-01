@@ -1,6 +1,8 @@
-# vLLM Ascend for 310P
+# vLLM Ascend for 310P · Optimized
 
 **English** · [简体中文](README.zh.md)
+
+> **Hybrid V2** adds SSD-backed PLE lookup, a CPU row cache, TP2 graph optimizations and OpenCode tool calling. See the [deployment profile and validation notes](docs/hybrid-v2.zh.md) for the opt-in settings. This repository builds on [JiaSalixYe/vllm-ascend-310p at 376de00](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/376de0028c0652f4f9918956f2c795269ae7296a). The performance data below describes earlier versions.
 
 Community-driven vLLM-Ascend enhancements for Ascend 310P, focusing on extended model support, performance optimization and practical deployment.
 
@@ -50,7 +52,7 @@ To [accelerate the generic path](docs/deployment.md#generic-fast), run `QWEN4_GE
 
 #### December 25 · Optional GDN tail fusion
 
-Run `./scripts/prepare.sh "$MODEL_DIR"` again after upgrading. The generic path supports [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail). It defaults to off. Dedicated TP2 keeps its existing computation.
+The generic path supports [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) and defaults to off. The 2026-12-31 local build enables this by default for dedicated TP2 P96 and P101. Set the flag to `0` to compare.
 
 On two 310P3 chips at [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266), enabling fusion reduced time to first token from 0.435 s to 0.349 s for a 103-token prompt and from 0.862 s to 0.463 s on average for four concurrent 52-token prompts. Outputs matched across all 103 request pairs on the two paths. Dedicated TP2 decode throughput was 0.57%–1.82% lower than in the previous public revision. [Full comparison and known accuracy issues](docs/performance.md#gdn-tail)
 

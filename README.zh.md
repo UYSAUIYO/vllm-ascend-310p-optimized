@@ -1,6 +1,8 @@
-# vLLM Ascend for 310P
+# vLLM Ascend for 310P · 优化版
 
 [English](README.md) · **简体中文**
+
+> **混合推理 V2**　提供 SSD 直接查表、CPU 热行缓存、TP2 分档计算图和 OpenCode 自动工具调用。参见[启用方式与验证范围](docs/hybrid-v2.zh.md)。本仓库基于 [JiaSalixYe/vllm-ascend-310p 的 376de00](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/376de0028c0652f4f9918956f2c795269ae7296a) 独立维护。下文历史性能数据来自原版。
 
 面向昇腾 310P 的 vLLM-Ascend 社区增强版，专注于模型适配、极致性能优化与实际部署。
 
@@ -50,7 +52,7 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 #### 12 月 25 日 · 可选的 GDN 尾段融合
 
-升级后请重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。通用路径可用 [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) 开启融合，默认关闭。专用 TP2 沿用原计算路径。
+原版通用路径可用 [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) 开启融合，默认关闭。2026-12-31 的优化副本在专用 TP2 的 P96、P101 默认开启，设为 `0` 可对照。
 
 双 310P3 在 [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266) 上对比开关，103 token 单请求首包从 0.435 秒降至 0.349 秒，四条 52 token 请求的平均首包从 0.862 秒降至 0.463 秒。两条路径共 103 对请求的输出一致。专用 TP2 的 Decode 比上一公开版低 0.57%～1.82%。[完整对照与已知精度问题](docs/performance.md#gdn-tail)
 

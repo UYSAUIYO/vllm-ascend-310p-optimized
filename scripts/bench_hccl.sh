@@ -24,7 +24,7 @@ source scripts/internal/pins.sh
 check_pinned_image
 memory=$((3*tp+3))
 python3 -B scripts/internal/bench_hccl.py --check "$devices" "$memory"
-exec docker run --rm --pull=never --runtime=ascend --network none --shm-size=1g \
+exec docker run --rm --runtime=ascend --network none --shm-size=1g \
   --cpus="$(docker_cpu_limit "$((tp+1))")" --memory="${memory}g" --memory-swap="${memory}g" \
   --pids-limit="$((256*(tp+1)))" --tmpfs /tmp:rw,size=512m \
   -e ASCEND_VISIBLE_DEVICES="$devices" -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \

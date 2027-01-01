@@ -24,8 +24,8 @@ check_pinned_image
 mkdir -p build
 out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")
 compile_native() {
-  docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --tmpfs /tmp:rw,exec,size=2g --tmpfs /out:rw,size=64m \
+  docker run --rm --network none --runtime runc --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp:rw,exec,size=2g --tmpfs /out:rw,size=1g \
   --cpus="$(docker_cpu_limit 2)" --memory=4g --memory-swap=4g -e HOME=/tmp -e OMP_NUM_THREADS=1 \
   -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1 -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 \
   -e VLLM_PACKAGE="$vllm_pkg" -e ASCEND_PACKAGE="$ascend_pkg" -e ASCEND_BUILD="$ascend_build" \
@@ -39,18 +39,21 @@ compile_native() {
 }
 compile_native | tar -C "$out" -xf -
 # tar may restore the world-writable tmpfs mode. Keep the tree readable by runc.
-if [[ $profile_name == release ]]; then chmod 755 "$out"; fi
-if [[ $arch == arm64 ]]; then
-  echo "ARM64: verifying compiler outputs with a second clean build" >&2
-  compile_native -e COMPARE_BUILD=1 -v "$out:/first:ro"
+if [[ $profile_name == release ]]; then
+  # 101 上的第二个容器需要遍历并读取解包后的子目录。
+  chmod -R a+rX "$out"
+  python3 -B scripts/internal/release.py "$out/ascend"
+fi
+echo "$arch: verifying compiler outputs with a second clean build" >&2
+compile_native -e COMPARE_BUILD=1 -v "$out:/first:ro"
+python3 -B scripts/internal/artifacts.py "$out" "$template" "$child" "$arch"
+if [[ -n ${CANN_OPS_TRANSFORMER:-} ]]; then
+  python3 -B scripts/internal/artifacts.py "$out" "$PWD/configs/moe.sha256" "$child" "$arch"
 fi
 if [[ $profile_name == release ]]; then
   # Validate the extracted host files immediately before switching the release link.
   python3 -B scripts/internal/release.py "$out/ascend"
   verify_release_native "$out"
-  if [[ $arch == amd64 ]]; then
-    check_files "Extracted release artifacts" "$out" "$template"
-  fi
   ln -sfnT "${out##*/}" build/qwen4-release
 else
   ln -sfnT "${out##*/}" build/qwen4-current

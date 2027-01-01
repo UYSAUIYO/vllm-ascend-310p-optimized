@@ -9,12 +9,43 @@ from functools import partial
 import torch
 
 from . import draft, prefill, prefill_slots
+from .execution import TP2_LENGTH_BLOCKS, TP2_PAGE_SIZE
 from .flat_kv import gather, write
 from .page_select import select as _selected_tokens
 from .verify import verify
 
 CONSUME = 4
 _SPARSE_ROWS_PER_TILE = 32
+_TP2_TOKEN_LIMITS = {blocks: length - 1 for length, blocks in TP2_LENGTH_BLOCKS.items()}
+
+
+def _linear_page_end(last, blocks):
+    """跳过空页，返回连续 KV 视图的右开边界。额外的调度槽不参与注意力。"""
+    limit = _TP2_TOKEN_LIMITS.get(blocks, (blocks - 1) * TP2_PAGE_SIZE)
+    if last >= limit:
+        raise ValueError(f"QSA 位置 {last} 超出专用 TP2 的可用长度 {limit}")
+    return last // TP2_PAGE_SIZE + 2
+
+
+def _tile_kernels(mode, start_pos):
+    """选组和掩码仍沿用 tile_mode，仅独立选择 QK 与 PV 内核。"""
+    if mode == "pv49" and prefill.optimized():
+        # 沿用长历史的 16K 分界。短历史只替换 PV，避免为 QK 额外打包整段 K。
+        return start_pos >= 16384, "pipe53"
+    return mode == "pipe53", mode
+
+
+def _tile_probs(selected, invalid, dtype, pv_mode):
+    # 旧 pv49 的归一化宽度固定为 2051。提前补列会改变 FP32 求和次序。
+    width = invalid.shape[-1]
+    if selected.shape[-1] != width:
+        selected = selected[..., :width].contiguous()
+    scores = selected.view(32, 1, 8, width).float()
+    scores.masked_fill_(invalid, -math.inf)
+    probs = scores.softmax(dim=-1).to(dtype).flatten(0, 1)
+    if pv_mode == "pipe53" and width == 2051:
+        probs = torch.nn.functional.pad(probs, (0, 13)).contiguous()
+    return probs
 
 
 def _page_major_index_cache(cache):
@@ -111,6 +142,10 @@ def sparse_paged_qsa(
     tokens = raw.num_actual_tokens
     logical = raw.logical_positions[:tokens].cpu().tolist()
     starts = raw.query_start_loc.cpu().tolist()
+    # 专用 TP2 只调度一条请求。先检查位置，再写入原始环、压缩组和主 KV。
+    if tokens:
+        blocks = min(cache[0].shape[0], cache[1].shape[0], indexer.compressed_key_cache.kv_cache.shape[0])
+        page_end = _linear_page_end(logical[-1], blocks)
     index_query, group_cache = _update_indexer(
         indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
     )
@@ -138,9 +173,7 @@ def sparse_paged_qsa(
         physical = None
         page_k = page_v = None
         if stop-last_dense>=32:
-            if stop-last_dense>=128 and query.shape[1:]==(8,256) and logical[stop-1]<262144 and cache_k.shape[1:]==cache_v.shape[1:]==(1152,1,256):
-                # P39 enforces physical page = logical page + 1.
-                page_end = logical[stop-1]//1152+2
+            if stop-last_dense >= 128 and query.shape[1:] == (8, 256) and stop == tokens:
                 page_k = cache_k[1:page_end].view(-1,1,256)
                 page_v = cache_v[1:page_end].view(-1,1,256)
             else:
@@ -187,6 +220,7 @@ def sparse_paged_qsa(
                     return scores.topk(512,dim=1,sorted=False).indices.int()
 
         mode = prefill.tile_mode(logical[last_dense], logical[stop-1]+1, last_dense, stop) if planned else None
+        sparse_qk, pv_mode = _tile_kernels(mode, logical[last_dense]) if planned else (False, None)
         if mode in ("pipe53", "shared"):
             if mode == "pipe53" and prefill.optimized():
                 quarters = prefill.select_groups(index_query, grouped, seen, columns, logical, stop)
@@ -199,12 +233,14 @@ def sparse_paged_qsa(
             tail_groups = (pos_all // 4).int()
             if mode == "pipe53":
                 periodic_mask = torch.nn.functional.pad(periodic_mask, (0, 13), value=True)
+            if sparse_qk:
                 packed_k = prefill.pack_pages(page_k, n)
         # All KV and index writes are complete before narrowing intermediate draft attention.
         query_start = draft.query_start(starts, logical, planned, last_dense, stop)
         for start in range(query_start, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
-            query_positions = raw.logical_positions[start:end].long()
+            if not sparse_qk:
+                query_positions = raw.logical_positions[start:end].long()
             if planned:
                 offset = start-last_dense
                 if mode in ("pipe53", "shared"):
@@ -212,7 +248,7 @@ def sparse_paged_qsa(
                     chosen = quarters[part][row:row+32]
                 else:
                     chosen = select_tile(offset)
-                if mode != "pipe53":
+                if not sparse_qk:
                     complete = (chosen[...,None]*4+lanes).flatten(1)
                     tail = tails[offset:offset+32]
                     indices = torch.cat((complete,tail),dim=1)
@@ -238,18 +274,16 @@ def sparse_paged_qsa(
             if use_dense:
                 history = logical[end-1]+1
                 q_flat = query[start:end].reshape(256,256)*scale
-                if mode == "pipe53":
-                    selected = prefill.sparse_qk(q_flat, packed_k, groups)
+                if sparse_qk:
+                    selected = prefill.sparse_qk(q_flat.contiguous(), packed_k, groups)
                 else:
                     rows32 = torch.arange(32,device=query.device,dtype=torch.int32)
                     stripes = (page_k[:history,0] @ q_flat.T).view(-1,8)
                     address = tile_slots.int()*32+rows32[:,None]
                     selected = stripes.index_select(0,address.flatten()).view(32,2051,8).transpose(1,2).contiguous()
-                scores32 = selected.view(32,1,8,-1).float()
-                scores32.masked_fill_(invalid_tile,float('-inf'))
-                probs32 = scores32.softmax(dim=-1).to(page_v.dtype).flatten(0,1)
+                probs32 = _tile_probs(selected, invalid_tile, page_v.dtype, pv_mode)
                 if fused_pv:
-                    prefill.apply_pv(mode, probs32, packed_v, groups, output[start:end])
+                    prefill.apply_pv(pv_mode, probs32, packed_v, groups, output[start:end])
                     continue
             tile_start, tile_end = start, end
             all_ids, all_valid, all_pos = indices, valid, query_positions

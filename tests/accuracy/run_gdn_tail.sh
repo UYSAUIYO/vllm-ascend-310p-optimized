@@ -16,7 +16,7 @@ check_files "Kernel sources" . "$PWD/configs/kernels.sha256"
 mounts=()
 if [[ $profile_name == release ]]; then
   out=$(realpath -e build/qwen4-release)
-  if [[ $arch == arm64 ]]; then select_built_snapshot "$out/arm64-artifacts-release.build"; fi
+  select_built_snapshot "$out/$arch-artifacts-release.build"
   check_pinned_image
   python3 -B scripts/internal/release.py "$out/ascend"
   verify_release_native "$out"
@@ -25,19 +25,21 @@ else
   check_pinned_image
   out=$(realpath -e build/qwen4-current)
 fi
-if [[ $arch == arm64 ]]; then
-  python3 -B scripts/internal/artifacts.py "$out" "$template" "$child"
-  template="$out/arm64-${template##*/}"
-else
-  check_files "Compiled artifacts" "$out" "$template"
-fi
+python3 -B scripts/internal/artifacts.py "$out" "$template" "$child" "$arch"
+template="$out/$arch-${template##*/}"
 while read -r digest rel; do
   case "$rel" in
     recurrent_gated_delta_rule_v310/*) mounts+=(-v "$out/$rel:$vendor/$rel:ro") ;;
   esac
 done < "$template"
 python3 -B scripts/internal/bench_hccl.py --check "$1" 6
-exec docker run --rm --pull=never --runtime=ascend --network none --shm-size=1g \
+if docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}' | grep -Fxq ascend; then
+  runtime=(--runtime=ascend)
+else
+  ascend_host_args "$1"
+  runtime=(--runtime=runc "${ascend_host[@]}")
+fi
+exec docker run --rm "${runtime[@]}" --network none --shm-size=1g \
   --cpus="$(docker_cpu_limit 3)" --memory=6g --memory-swap=6g --ulimit core=0:0 \
   --pids-limit=768 --tmpfs /tmp:rw,size=512m -e ASCEND_VISIBLE_DEVICES="$1" \
   -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e HOME=/tmp -e MALLOC_ARENA_MAX=2 \

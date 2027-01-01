@@ -44,9 +44,11 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                         "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
                         "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
                         "QWEN4_GDN_ALIGN", "QWEN4_GDN_TAIL", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
-                        "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP"):
+                        "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP", "QWEN4_HC_PARTIAL"):
                 env.pop(key, None)
-            for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
+            for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS",
+                        "HYBRID", "HYBRID_CONTEXT", "PLE_CACHE_MIB", "SHORT_GRAPH",
+                        "QSA_BUCKETS", "QSA_SHARED_SLOTS", "TP2_DRAFT_REDUCE", "AUTO_TOOLS"):
                 env.pop("QWEN4_" + key, None)
             env.update({"QWEN4_" + key: value for key, value in settings.items()})
             if route is not None:
@@ -74,8 +76,39 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
 
         for invalid in [(), ("--check",), (model, "--chek"), (model, ""), (model, "--check", "extra")]:
             run(*invalid, status=2)
-        assert "--runtime=ascend" not in run(model, "--check")
+        assert "--device=/dev/davinci_manager" not in run(model, "--check")
         assert "--cpus=8 " in run(model)
+        hybrid = run(model, HYBRID="1")
+        for flag in ("--enable-auto-tool-choice", "--tool-call-parser", "--reasoning-parser"):
+            assert flag not in hybrid
+        tools = run(model, HYBRID="1", AUTO_TOOLS="1", QSA_BUCKETS="16384,131072",
+                    QSA_SHARED_SLOTS="1", TP2_DRAFT_REDUCE="1")
+        assert tools.count("--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3") == 1
+        assert "--max-model-len 393217 " in tools and "QWEN4_TP2_DRAFT_REDUCE=1 " in tools
+        probe = run(model, "--check", AUTO_TOOLS="1")
+        assert "--device=/dev/davinci_manager" not in probe and "--tool-call-parser" not in probe
+        run(model, AUTO_TOOLS="2", status=2, error="QWEN4_AUTO_TOOLS")
+        run(model, PLE_LOOKUP="direct", status=2, error="QWEN4_HYBRID")
+        assert "--num-gpu-blocks-override 354 --max-model-len 393217 " in hybrid
+        assert "VLLM_310P_PLE_CACHE_MIB=64 " in hybrid and "VLLM_310P_SHORT_GRAPH=1 " in hybrid
+        assert all(key not in hybrid for key in ("QSA_BUCKETS", "QSA_SHARED_SLOTS", "TP2_DRAFT_REDUCE",
+                                                 "use_local_argmax_reduction"))
+        v2 = run(model, HYBRID="1", QSA_BUCKETS="16384,131072", QSA_SHARED_SLOTS="1", TP2_DRAFT_REDUCE="1")
+        assert "QWEN4_QSA_BUCKETS=16384,131072 " in v2 and "QWEN4_QSA_SHARED_SLOTS=1 " in v2
+        assert "QWEN4_TP2_DRAFT_REDUCE=1 " in v2 and '"use_local_argmax_reduction":true' in v2
+        for limits in ("2048", "16384,", "65536,16384", "16384,16384", "16384,65536,131072"):
+            run(model, HYBRID="1", QSA_BUCKETS=limits, status=2)
+        run(model, HYBRID="1", SHORT_GRAPH="0", QSA_BUCKETS="65536", status=2)
+        run(model, HYBRID="1", SHORT_GRAPH="0", QSA_SHARED_SLOTS="1", status=2)
+        run(model, HYBRID="1", TP2_DRAFT_REDUCE="2", status=2)
+        run(model, TP2_DRAFT_REDUCE="1", status=2)
+        control = run(model, HYBRID="1", HYBRID_CONTEXT="262144", SHORT_GRAPH="0", PLE_CACHE_MIB="0")
+        assert "--num-gpu-blocks-override 240 --max-model-len 262145 " in control
+        assert "VLLM_310P_PLE_CACHE_MIB=0 " in control and "VLLM_310P_SHORT_GRAPH=0 " in control
+        run(model, route="generic", HYBRID="1", status=2)
+        run(model, HYBRID="1", HYBRID_CONTEXT="524288", status=2)
+        run(model, HYBRID="1", PLE_CACHE_MIB="513", status=2)
+        run(model, SHORT_GRAPH="1", status=2)
         assert "--cpus=2 " in run(model, tp="8", cpus=2).splitlines()[-1]
         small = run(model, cpus=1)
         assert small.count("--cpus=1 ") == 1 + int(release)
@@ -100,7 +133,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "QWEN4_PATH=generic" in expert and dispatcher in expert
         assert "--speculative-config" not in expert and "--compilation-config" in expert
         check = run(model, "--check", EP="1", mode="graph")
-        assert "--runtime=ascend" not in check and dispatcher in check
+        assert "--device=/dev/davinci_manager" not in check and dispatcher in check
         assert "/qwen4-ep.sha256:ro" in check and check.rstrip().splitlines()[-2].endswith(" --ep")
         assert "/qwen4-ep.sha256" not in ordinary
         assert dispatcher not in run(model, route="generic")
@@ -201,8 +234,15 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "QWEN4_BATCH_MODE=stable" not in preset and "--enable-expert-parallel" not in preset
         assert "QWEN4_GDN_TAIL=" not in preset
         assert "QWEN4_GDN_TAIL=" not in run(model, GENERIC_FAST="1", MAX_NUM_SEQS="4")
-        assert "QWEN4_PATH=tp2" in run(model, GDN_TAIL="0")
-        for value in ("1", "2", "", "on"):
+        assert "QWEN4_GDN_TAIL=1" in run(model, route="tp2")
+        assert "QWEN4_GDN_TAIL=" not in run(model, route="tp2", GDN_TAIL="0")
+        assert "QWEN4_GDN_TAIL=" not in run(model, prefill="p96-base")
+        assert "QWEN4_HC_PARTIAL=" not in run(model)
+        assert "QWEN4_HC_PARTIAL=1" in run(model, HC_PARTIAL="1")
+        assert "QWEN4_HC_PARTIAL=1" in run(model, GENERIC_FAST="1", HC_PARTIAL="1")
+        run(model, route="generic", HC="torch", HC_PARTIAL="1", status=2, error="QWEN4_HC_PARTIAL")
+        for value in ("2", "", "on"):
+            run(model, route="tp2", HC_PARTIAL=value, status=2, error="QWEN4_HC_PARTIAL")
             run(model, route="tp2", GDN_TAIL=value, status=2, error="QWEN4_GDN_TAIL")
         run(model, GENERIC_FAST="1", GDN_TAIL="1", status=2, error="QWEN4_GDN_TAIL")
         run(model, BATCH_MODE="stable", GDN_TAIL="1", HC="torch", status=2, error="QWEN4_GDN_TAIL")
@@ -250,7 +290,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "QWEN4_PATH=generic" in run(model, **{option: "4"})
         for tp in ("2", "4", "8", "16"):
             route = "generic" if tp == "2" else None
-            assert "--runtime=ascend" not in run(model, "--check", tp=tp, route=route)
+            assert "--device=/dev/davinci_manager" not in run(model, "--check", tp=tp, route=route)
             multi = run(model, tp=tp, route=route)
             assert "QWEN4_BATCH_MODE=" not in multi
             assert "QWEN4_BATCH_MODE=stable" in run(model, tp=tp, route=route, BATCH_MODE="stable")
@@ -352,7 +392,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, prefill="p101", status=2 if release else 1)
         commands = run(model).splitlines()
         precheck, = (line for line in commands if "/layout.py check " in line)
-        launch, = (line for line in commands if "--runtime=ascend" in line)
+        launch, = (line for line in commands if "--device=/dev/davinci_manager" in line)
         assert commands.index(precheck) < commands.index(launch)
         assert precheck.count("/kernel/ascend310p/") == 4
         assert "--max-model-len 262145 --max-num-batched-tokens 4096" in launch
@@ -367,8 +407,10 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "QWEN4_PATH=tp2" in launch and "P29_BATCH=1" in launch
         assert "--tensor-parallel-size 2" in launch and "--speculative-config" in launch
         assert "QWEN4_PREFILL=p96" in launch and "--no-async-scheduling" in launch
-        assert "--runtime=ascend" in launch and launch.count("/kernel/ascend310p/") == 4
-        prefix = "arm64-" if platform.machine() in ("aarch64", "arm64") else ""
+        assert "--runtime=runc" in launch and launch.count("/kernel/ascend310p/") == 4
+        for dev in (0, 1):
+            assert f"--device=/dev/davinci{dev}:/dev/davinci{dev}" in launch
+        prefix = "arm64-" if platform.machine() in ("aarch64", "arm64") else "amd64-"
         assert f"/{prefix}{artifacts}.sha256:/qwen4-artifacts.sha256:ro" in launch
         assert ":/alt/vllm/models/qwen4_exp/amd/model.py:ro" in launch
         assert ":/python/site-packages/vllm_ascend/_310p/models:ro" in launch
@@ -392,7 +434,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                 "#!/bin/sh\nset -e\necho attempt >> attempts\nln -sfnT qwen4.new build/qwen4-release\n"
             )
             recovered = run(model, "--check")
-            assert "--runtime=ascend" not in recovered and "/qwen4.new/ascend,dst=/staged,readonly" in recovered
+            assert "--device=/dev/davinci_manager" not in recovered and "/qwen4.new/ascend,dst=/staged,readonly" in recovered
             assert not (prior / "ascend/__init__.py").exists()
             assert entry.read_bytes() == original
             run(model, "--check")

@@ -7,10 +7,13 @@ PATH = os.getenv("QWEN4_PATH", "tp2" if TP == 2 else "generic")
 if TP < 2 or PATH not in ("tp2", "generic") or (PATH == "tp2" and TP != 2):
     raise ValueError("Invalid 310P Qwen4 execution path")
 OPTIMIZED = PATH == "tp2"
+# 专用路径的长度含一个采样预留槽。块总数还包含空页、原始索引环和递归状态。
+TP2_LENGTH_BLOCKS = {262145: 240, 393217: 354}
+TP2_PAGE_SIZE = 1152
 _BATCH_MODE = os.getenv("QWEN4_BATCH_MODE", "native")
 STABLE_BATCH = not OPTIMIZED and _BATCH_MODE in ("stable", "replay")
 REPLAY_BATCH = not OPTIMIZED and _BATCH_MODE == "replay"
-FUSED_GDN_TAIL = STABLE_BATCH and os.getenv("QWEN4_GDN_TAIL") == "1"
+FUSED_GDN_TAIL = (OPTIMIZED or STABLE_BATCH) and os.getenv("QWEN4_GDN_TAIL") == "1"
 DEVICE_QSA_METADATA = not OPTIMIZED and os.getenv("QWEN4_QSA_METADATA") == "device"
 # recurrent_gated_delta_rule_v310.h reserves MAX_MTP rows, including the target.
 MAX_VERIFY_WIDTH = 8

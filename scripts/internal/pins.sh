@@ -52,6 +52,23 @@ select_built_snapshot() {
   return 1
 }
 
+# 兼容 101 上的 Docker 18.09。服务和独立算子测试共用设备及驱动映射，CANN 留在镜像内。
+ascend_host_args() {
+  local dev
+  local -a ids
+  IFS=, read -ra ids <<< "$1"
+  ascend_host=()
+  for dev in "${ids[@]}"; do
+    ascend_host+=(--device="/dev/davinci${dev}:/dev/davinci${dev}")
+  done
+  ascend_host+=(--device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc
+    -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro
+    -v /etc/ascend_install.info:/etc/ascend_install.info:ro
+    -v /usr/local/dcmi:/usr/local/dcmi:ro
+    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
+    -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro)
+}
+
 # Docker rejects quotas larger than the local engine's logical CPU count.
 # nproc also respects affinity. OpenMP thread limits belong to the workload.
 docker_cpu_limit() {
@@ -82,7 +99,7 @@ check_pinned_image() {
   # Keep the image's PYTHONPATH, matching the CLI. -P excludes the probe's directory.
   local result
   local -a paths
-  result=$(docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
+  result=$(docker run --rm --runtime runc --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges -e HOME=/tmp -v "$PWD/versions.toml:/versions.toml:ro" \
     -v "$template:/pinned-artifacts.sha256:ro" -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
     -BP /layout.py discover "$profile_name" "$arch" "$image") || return 1
@@ -110,7 +127,7 @@ check_files() {
 
 # Use the original package from a fresh container, before any overlay hides it.
 verify_release_native() {
-  docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
+  docker run --rm --network none --runtime runc --read-only --cap-drop ALL \
     --security-opt no-new-privileges --mount "type=bind,src=$1/ascend,dst=/staged,readonly" \
     -v "$PWD/scripts/internal/release.py:/verify.py:ro" --entrypoint python3 "$image" \
     -IB /verify.py /staged "$ascend_pkg"

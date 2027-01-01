@@ -22,6 +22,16 @@ tag = "nightly-releases-v0.34.0-310p"
 
 # Newest verified snapshot first for each native architecture.
 [[release.snapshots]]
+# 2026-12-29 image, pulled 2026-12-30 and imported offline on 101 (Docker 18.09).
+# Docker 18.09 drops RepoDigests on `docker load`, so the `index` slot below
+# holds the local config digest (= Docker image ID) found on 101.  The real
+# arm64 manifest digest remains in the `arm64` slot.  The public tag has since
+# moved to a newer build; this entry is intentionally pinned to the imported one.
+index = "sha256:bff79e83eeafab2b2ca63bf3104b2962dc17f75b8598acef85476c01b8a0adcc"
+arm64 = "sha256:0e08a928b47d5e0cddd33b0df1f7b837cfd944f186391e5e51124f9e07bf7443"
+ascend_commit = "18062906abc05822f5e04bf732386d0bf779d14c"
+
+[[release.snapshots]]
 index = "sha256:9a597ed0a7325ac50c6605d5401cefdeb301b03156cf4bc8763503b44626c8d3"
 arm64 = "sha256:8d3b2aedfa9d54881b1abda023cdff71ee387b9f8cfa46fdf1f47958ceb679e6"
 ascend_commit = "5ff8a733c1a554307a98e7c1b71360390d84cf26"
